@@ -1,4 +1,4 @@
-import { createJitterBufferController, setViewerOffer, supportsEfficientHEVC } from './codec.js';
+import { createJitterBufferController, setViewerOffer, supportsEfficientHEVC, waitForViewerCandidates } from './codec.js';
 import { api } from './api.js';
 import { resolveOfferMaxSize } from './display-mode.js';
 import { t } from './i18n.js';
@@ -652,6 +652,7 @@ export function initSession({
       if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
       const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, effectiveCodec);
       // The browser connects to the private UDP candidate in the host answer.
+      await waitForViewerCandidates(pc, host, 2000);
       if (generation !== version) return;
       const request = {
         sdp: pc.localDescription.sdp,

@@ -231,6 +231,25 @@ export async function setViewerOffer(pc, display, fps, codec) {
   return { hevcLevel: verifiedHEVCLevel };
 }
 
+// A host on tailmux cannot receive the browser's first ICE check, so it sends
+// one to the candidates in the offer instead (needsViewerCandidates in its
+// status). For such a host this resolves once the browser has gathered its
+// candidates into pc.localDescription, or after timeoutMs; for any other host
+// at once.
+export function waitForViewerCandidates(pc, host, timeoutMs) {
+  if (host?.needsViewerCandidates !== true || pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', check);
+      resolve();
+    };
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    const timer = setTimeout(done, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
 export function createJitterBufferController(pc, isActive) {
   let videoReceiver = null;
   let targetMs = null;

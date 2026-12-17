@@ -3,7 +3,6 @@
 #include "WinFs.h"
 #include <iphlpapi.h>
 #include <tlhelp32.h>
-#include <winsvc.h>
 #include <algorithm>
 #include <cctype>
 #include <vector>
@@ -109,7 +108,7 @@ std::string makeClearDirectCookie(bool secure) {
     if (secure) c += "; Secure";
     return c;
 }
-bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
+bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort, bool tailmux) {
     if (clientPort <= 0 || clientPort > 65535 || serverPort <= 0 || serverPort > 65535) return false;
     ULONG size = 0;
     if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) !=
@@ -137,21 +136,14 @@ bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
     }
     if (peerPid == 0) return false;
 
-    // Query SCM for the running Tailscale service PID first.
-    DWORD servicePid = 0;
-    if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
-        if (SC_HANDLE svc = OpenServiceW(scm, L"Tailscale", SERVICE_QUERY_STATUS)) {
-            SERVICE_STATUS_PROCESS ssp{};
-            DWORD needed = 0;
-            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
-                                     sizeof(ssp), &needed) &&
-                ssp.dwCurrentState == SERVICE_RUNNING && ssp.dwProcessId != 0) {
-                servicePid = ssp.dwProcessId;
-            }
-            CloseServiceHandle(svc);
-        }
-        CloseServiceHandle(scm);
+    // tailmux serves from its own LocalSystem service process and nothing else.
+    if (tailmux) {
+        const DWORD tailmuxPid = runningServicePid(L"tailmux");
+        return tailmuxPid != 0 && tailmuxPid == peerPid;
     }
+
+    // Query SCM for the running Tailscale service PID first.
+    const DWORD servicePid = runningServicePid(L"Tailscale");
     if (servicePid != 0 && servicePid == peerPid) return true;
 
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, peerPid);
@@ -243,7 +235,12 @@ void registerTailnetAuth(http::Server& server, const bool& test, const int& port
         auto host = r.get_header_value("Host");
         bool allowed = hostLocal;
         if (!allowed && !test && !r.has_header("Tailscale-Funnel-Request")) {
-            if (isLoopbackPeerSystemTailscaled(r.remote_port, port)) {
+            bool tailmux = false;
+            {
+                std::lock_guard lock(mutex);
+                tailmux = net.cli.tailmux;
+            }
+            if (isLoopbackPeerSystemTailscaled(r.remote_port, port, tailmux)) {
                 std::lock_guard lock(mutex);
                 if (host == net.authority && !host.empty()) {
                     auto ip = peerIP(r);

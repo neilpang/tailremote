@@ -110,7 +110,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
         if (!parseFrameRate(offer["fps"], fps, &parseErr) || !parseBitrateLimit(offer, cap, &parseErr))
             return replyError(res, parseErr, 400);
 
-        std::string ip, dns, key, idErr;
+        std::string ip, dns, key, idErr, viewerIp;
+        bool rewriteCandidates = false;
         if (!generateId(key, &idErr)) return replyError(res, idErr, 400);
         auto owner = ownerOf(r);
         if (!offer["displayID"].isString()) return replyError(res, "Missing displayID", 400);
@@ -128,6 +129,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
                 if (ip.empty()) return replyError(res, "No active IPv4 interface available for Direct Network.", 500);
             } else {
                 ip = net.ip;
+                rewriteCandidates = rewritesViewerCandidates(isDirect, net);
+                if (rewriteCandidates) viewerIp = tailnetIPv4Of(net, owner);
                 if (ip.empty()) return replyError(res, "No Tailscale IPv4 address", 400);
                 if (!test) {
                     for (const auto& peer : net.peers) for (const auto& address : peer.ips)
@@ -202,7 +205,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, const bool& test,
             }
         }
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr,
+        if (!session->answer(rewriteCandidates ? tailmuxViewerCandidates(offer.str("sdp"), viewerIp) : offer.str("sdp"),
+                             ip, offer.boolean("audio",false), sdp, ansErr,
                              codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }

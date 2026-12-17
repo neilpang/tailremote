@@ -219,6 +219,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, const bool& test,
         codecs.push("H264");
         payload.set("sameDevice", hostLocal && !test)
                .set("localSettings", hostLocal);
+        // See tailmuxViewerCandidates: the offer has to carry the viewer's candidates.
+        if (rewritesViewerCandidates(isDirect, net)) payload.set("needsViewerCandidates", true);
         auto screens = payload.addArr("displays");
         for (auto& d : outputs) {
             auto row = screens.pushObj();
