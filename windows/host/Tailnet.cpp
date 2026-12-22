@@ -1,8 +1,13 @@
 #include "Tailnet.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "SettingsStore.h"
 #include "WinFs.h"
 #include <windows.h>
 #include <shlobj.h>
+#include <winsvc.h>
 #include <algorithm>
+#include <cctype>
 #include <thread>
 
 namespace tv {
@@ -48,10 +53,19 @@ std::wstring resolveTailscaleExe() {
     if (!exe.empty() && fs::isRegularFile(exe)) return exe;
     return {};
 }
+
+std::wstring resolveTailmuxExe() {
+    PWSTR programFiles = nullptr;
+    std::wstring exe;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &programFiles)) && programFiles)
+        exe = fs::join(fs::join(programFiles, L"tailmux"), L"tailmux.exe");
+    CoTaskMemFree(programFiles);
+    return !exe.empty() && fs::isRegularFile(exe) ? exe : std::wstring();
+}
 } // namespace
 
 bool isTailscaleInstalled() {
-    return !resolveTailscaleExe().empty();
+    return !resolveTailscaleExe().empty() || !resolveTailmuxExe().empty();
 }
 
 std::wstring executableDirectory() {
@@ -62,7 +76,133 @@ std::wstring executableDirectory() {
     return fs::parentPath(path);
 }
 
-bool tailscale(std::wstring args, std::string& output, std::string& err, TailnetErrKind* kindOut) {
+unsigned long runningServicePid(const wchar_t* serviceName, bool* known) {
+    if (known) *known = false;
+    DWORD pid = 0;
+    if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        if (SC_HANDLE svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS)) {
+            SERVICE_STATUS_PROCESS ssp{};
+            DWORD needed = 0;
+            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp),
+                                     sizeof(ssp), &needed)) {
+                // A service that is starting or stopping is in neither state yet.
+                if (known)
+                    *known = ssp.dwCurrentState == SERVICE_RUNNING || ssp.dwCurrentState == SERVICE_STOPPED;
+                if (ssp.dwCurrentState == SERVICE_RUNNING) pid = ssp.dwProcessId;
+            }
+            CloseServiceHandle(svc);
+        } else if (known && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) {
+            *known = true;
+        }
+        CloseServiceHandle(scm);
+    }
+    return pid;
+}
+
+bool preferTailmux(unsigned long tailscalePid, bool tailscaleKnown, unsigned long tailmuxPid) {
+    return tailscalePid == 0 && tailscaleKnown && tailmuxPid != 0;
+}
+
+bool selectTailnetCli(TailnetCli& cli, std::string& err) {
+    cli = {};
+    bool tailscaleKnown = false;
+    const unsigned long tailscalePid = runningServicePid(L"Tailscale", &tailscaleKnown);
+    if (!preferTailmux(tailscalePid, tailscaleKnown, runningServicePid(L"tailmux"))) return true;
+    cli.tailmux = true;
+    auto settingsDoc = settings::read();
+    if (tailmuxCliArgs(settingsDoc["tailmuxTailnet"], cli.args)) return true;
+    err = "Invalid tailmuxTailnet in TailRemote settings.json (one tailnet name: letters, digits, '-' or '_')";
+    return false;
+}
+
+bool rewritesViewerCandidates(bool isDirect, const Tailnet& net) {
+    return !isDirect && net.cli.tailmux;
+}
+
+std::string tailnetIPv4Of(const Tailnet& net, const std::string& ip) {
+    if (ip.find(':') == std::string::npos) return ip;
+    auto has = [&](const std::vector<std::string>& ips) { return std::find(ips.begin(), ips.end(), ip) != ips.end(); };
+    auto firstIPv4 = [](const std::vector<std::string>& ips) {
+        for (const auto& address : ips)
+            if (!address.empty() && address.find(':') == std::string::npos) return address;
+        return std::string();
+    };
+    std::string found;
+    if (has(net.selfIps)) found = net.ip;
+    for (const auto& peer : net.peers)
+        if (found.empty() && has(peer.ips)) found = firstIPv4(peer.ips);
+    return found.empty() ? ip : found;
+}
+
+bool tailmuxCliArgs(JsonVal tailnet, std::wstring& out) {
+    out = L"cli ";
+    if (tailnet.isNull()) return true;
+    if (!tailnet.isString()) return false;
+    const std::string name = tailnet.str();
+    if (name.empty()) return true;
+    // tailmux names a tailnet with one DNS label and matches it in lower case.
+    if (name.size() > 63) return false;
+    std::wstring profile;
+    for (char c : name) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') return false;
+        profile.push_back(static_cast<wchar_t>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    out += L"-profile " + profile + L" ";
+    return true;
+}
+
+std::string tailmuxViewerCandidates(const std::string& sdp, const std::string& viewerIp) {
+    in6_addr parsed{};
+    if (viewerIp.find('\0') != std::string::npos ||
+        (InetPtonA(AF_INET, viewerIp.c_str(), &parsed) != 1 && InetPtonA(AF_INET6, viewerIp.c_str(), &parsed) != 1))
+        return sdp;
+    auto lowerEquals = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                return false;
+        return true;
+    };
+    auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    const std::string_view all(sdp);
+    std::string out;
+    out.reserve(sdp.size() + 64);
+    size_t pos = 0;
+    while (pos < all.size()) {
+        size_t next = all.find('\n', pos);
+        next = next == std::string_view::npos ? all.size() : next + 1;
+        const std::string_view line = all.substr(pos, next - pos);
+        pos = next;
+        // a=candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type> ...
+        if (line.starts_with("a=candidate:")) {
+            const size_t end = line.find_last_not_of("\r\n") + 1;
+            std::string_view field[6];
+            size_t addressStart = 0;
+            int fields = 0;
+            for (size_t i = std::string_view("a=candidate:").size(); fields < 6;) {
+                while (i < end && blank(line[i])) ++i;
+                if (i == end) break;
+                size_t j = i;
+                while (j < end && !blank(line[j])) ++j;
+                if (fields == 4) addressStart = i;
+                field[fields++] = line.substr(i, j - i);
+                i = j;
+            }
+            if (fields == 6 && lowerEquals(field[2], "udp") && field[4].size() > 6 &&
+                lowerEquals(field[4].substr(field[4].size() - 6), ".local")) {
+                out.append(line.substr(0, addressStart));
+                out.append(viewerIp);
+                out.append(line.substr(addressStart + field[4].size()));
+                continue;
+            }
+        }
+        out.append(line);
+    }
+    return out;
+}
+
+bool tailscale(const TailnetCli& cli, std::wstring args, std::string& output, std::string& err,
+               TailnetErrKind* kindOut) {
     output.clear();
     if (kindOut) *kindOut = TailnetErrKind::None;
     auto fail = [&](TailnetErrKind kind, const char* msg) {
@@ -70,9 +210,11 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
         err = msg;
         return false;
     };
-    auto exe = resolveTailscaleExe();
+    const bool tailmux = cli.tailmux;
+    args = cli.args + args;
+    auto exe = tailmux ? resolveTailmuxExe() : resolveTailscaleExe();
     if (exe.empty())
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, tailmux ? "Cannot find tailmux.exe" : "Install Tailscale for Windows");
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle reader, writer;
     if (!CreatePipe(&reader.h, &writer.h, &sa, 0))
@@ -87,7 +229,7 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     PROCESS_INFORMATION pi{};
     auto cmd = L"\"" + exe + L"\" " + args;
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, tailmux ? "Cannot start tailmux.exe" : "Install Tailscale for Windows");
     Handle proc{pi.hProcess}, thread{pi.hThread};
     CloseHandle(writer.h); writer.h = nullptr;
     auto end = GetTickCount64() + 8000;
@@ -104,12 +246,15 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
         }
         if (GetTickCount64() > end || output.size() > 4 * 1024 * 1024) {
             TerminateProcess(proc.h, 1);
-            return fail(TailnetErrKind::Transient, "Tailscale timed out");
+            return fail(TailnetErrKind::Transient, tailmux ? "tailmux timed out" : "Tailscale timed out");
         }
     }
     WaitForSingleObject(proc.h, 1000);
     DWORD status = 1;
     GetExitCodeProcess(proc.h, &status);
+    if (status && tailmux)
+        return fail(TailnetErrKind::Transient,
+                    "tailmux command failed (with several tailnets, set tailmuxTailnet in TailRemote settings.json)");
     if (status) return fail(TailnetErrKind::Transient, "Tailscale command failed");
     return true;
 }
@@ -130,8 +275,12 @@ std::string TailnetPeer::activeNetworkPath() const {
 
 TailnetResult readTailnet() {
     TailnetResult out;
+    if (!selectTailnetCli(out.net.cli, out.error)) {
+        out.errKind = TailnetErrKind::Fatal;
+        return out;
+    }
     std::string raw;
-    if (!tailscale(L"status --json", raw, out.error, &out.errKind)) return out;
+    if (!tailscale(out.net.cli, L"status --json", raw, out.error, &out.errKind)) return out;
     auto stateDoc = JsonDoc::parse(raw);
     auto state = stateDoc.root();
     const std::string backendState = state.isObject() ? state.str("BackendState") : std::string{};
@@ -197,6 +346,9 @@ TailnetResult readTailnet() {
 }
 
 bool configureServe(const Tailnet& net, std::string& err, TailnetErrKind* kindOut) {
-    return configureServeWith(net, err, kindOut, tailscale);
+    return configureServeWith(net, err, kindOut,
+        [&](std::wstring args, std::string& output, std::string& runErr, TailnetErrKind* kind) {
+            return tailscale(net.cli, std::move(args), output, runErr, kind);
+        });
 }
 } // namespace tv
