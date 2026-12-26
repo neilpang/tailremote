@@ -230,6 +230,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
 
         std::string netAuthority;
         std::string netError;
+        bool needsViewerCandidates = false;
         std::string sessionErr;
         std::string sessionErrCode;
         std::string vddInstallErr;
@@ -248,6 +249,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             std::lock_guard lock(mutex);
             netAuthority = net.authority;
             netError = net.error;
+            // See tailmuxViewerCandidates: the offer has to carry the viewer's candidates.
+            needsViewerCandidates = rewritesViewerCandidates(isDirect, net);
             sessionRows.reserve(sessions.size());
             for (const auto& [sid, active] : sessions) {
                 SessionRow row;
@@ -290,6 +293,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         codecs.push("H264");
         payload.set("sameDevice", hostLocal && !test)
                .set("localSettings", hostLocal);
+        if (needsViewerCandidates) payload.set("needsViewerCandidates", true);
         auto screens = payload.addArr("displays");
         for (auto& d : outputs) {
             auto row = screens.pushObj();
