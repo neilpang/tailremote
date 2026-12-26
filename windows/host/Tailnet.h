@@ -243,8 +243,39 @@ inline std::string resolvePeerDisplayName(
     return dnsLabel;
 }
 
+// Whether Tailscale, or tailmux in its place, is installed.
 bool isTailscaleInstalled();
-bool tailscale(std::wstring args, std::string& out, std::string& err, TailnetErrKind* kindOut = nullptr);
+// Process ID of the named Windows service while it is running, else 0.
+// *known is true when the service is running, stopped or not installed, and
+// false while it is starting or stopping or when the service manager cannot tell.
+unsigned long runningServicePid(const wchar_t* serviceName, bool* known = nullptr);
+// tailmux (https://github.com/GrowlyX/tailmux) runs one Tailscale node per
+// tailnet inside its own service. It stands in for Tailscale only while the
+// Tailscale service is known not to be running and the tailmux service runs.
+bool preferTailmux(unsigned long tailscalePid, bool tailscaleKnown, unsigned long tailmuxPid);
+// The CLI that runs the tailscale commands of one refresh, chosen once so that
+// the status it reads and the serve it writes go to the same node.
+struct TailnetCli {
+    bool tailmux = false;
+    std::wstring args; // in front of every command: "cli [-profile <tailnet>] " for tailmux
+};
+// Chooses the CLI from the running services and settings.json. False, with
+// err set, when tailmux is chosen and "tailmuxTailnet" is not a tailnet name.
+bool selectTailnetCli(TailnetCli& cli, std::string& err);
+// The `tailmux cli` arguments that run a tailscale command against the
+// tailnet named by settings.json "tailmuxTailnet" (absent, null or empty:
+// tailmux's only tailnet). False when the value is not a tailnet name.
+bool tailmuxCliArgs(JsonVal tailnet, std::wstring& out);
+// tailmux keeps the host's tailnet address inside its own process and hands
+// no unsolicited UDP from the tailnet to this machine, so the host has to send
+// the first ICE check. Browsers name their own candidates with mDNS (.local)
+// host names; this gives each such UDP candidate in an offer the viewer's
+// tailnet address (see tailnetIPv4Of) and keeps its port. Other lines are
+// unchanged, and so is the whole sdp when viewerIp is not an IPv4 or IPv6
+// address.
+std::string tailmuxViewerCandidates(const std::string& sdp, const std::string& viewerIp);
+bool tailscale(const TailnetCli& cli, std::wstring args, std::string& out, std::string& err,
+               TailnetErrKind* kindOut = nullptr);
 struct TailnetPeer {
     std::string id, name, hostName, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
     bool online = true;
@@ -298,17 +329,28 @@ inline std::vector<std::string> orderCandidateIps(const std::vector<std::string>
 
 struct Tailnet {
     std::string authority, ip, error;
+    TailnetCli cli;
     std::vector<std::string> selfIps;
     std::vector<std::string> certDomains;
     std::vector<TailnetPeer> peers;
 
     std::vector<std::string> candidateIps() const {
+        // tailmux passes no check to the host's IPv6 address (see tailnetIPv4Of).
+        if (cli.tailmux) return ip.empty() ? std::vector<std::string>{} : std::vector<std::string>{ip};
         auto ordered = orderCandidateIps(selfIps);
         if (!ordered.empty()) return ordered;
         if (!ip.empty()) return {ip};
         return {};
     }
 };
+// Whether a server handles viewers as tailmuxViewerCandidates describes: only
+// the tailnet server (not Direct Network) of a host that runs on tailmux.
+bool rewritesViewerCandidates(bool isDirect, const Tailnet& net);
+// The IPv4 tailnet address of the device (a peer or this host) that has the
+// tailnet address ip, or ip itself when it is IPv4 or belongs to no known
+// device. tailmux routes only the IPv4 tailnet addresses of peers, while a
+// viewer may reach the host over IPv6.
+std::string tailnetIPv4Of(const Tailnet& net, const std::string& ip);
 struct TailnetResult {
     Tailnet net;
     TailnetErrKind errKind = TailnetErrKind::None;

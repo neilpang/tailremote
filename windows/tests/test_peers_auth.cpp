@@ -156,6 +156,8 @@ int main() {
 
     registerTailnetAuth(mainSrv, state);
     registerPeersRoute(mainSrv, state);
+    state.available = [] { return std::vector<Display>{}; };
+    registerCommonRoutes(mainSrv, false, state);
     mainSrv.Post("/api/settings", [&](const Req& r, Res& res) {
         if (!state.local(r)) return replyError(res, "Local settings required", 403);
         auto doc = MutJsonDoc::object();
@@ -169,6 +171,7 @@ int main() {
     CHECK(directPort > 0);
     registerDirectAuth(directSrv, state);
     registerPeersRoute(directSrv, state);
+    registerCommonRoutes(directSrv, true, state);
 
     SlowPeer slow;
     CHECK(slow.start());
@@ -305,6 +308,76 @@ int main() {
                                           "{}");
         if (rRemoteSettings.status != 403) {
             std::fprintf(stderr, "FAIL: remote /api/settings status=%d\n", rRemoteSettings.status);
+            rc = 1;
+            break;
+        }
+
+        // 7. needsViewerCandidates: only the tailnet server of a tailmux host sets it
+        auto setTailmux = [&](bool on) {
+            std::lock_guard lock(state.mutex);
+            state.net.cli.tailmux = on;
+        };
+        auto statusFlag = [](const HttpReply& r) {
+            auto doc = JsonDoc::parse(r.body);
+            if (r.status != 200 || !doc.isObject()) return -1;
+            if (!doc.root().contains("needsViewerCandidates")) return 0;
+            return doc.root().boolean("needsViewerCandidates", false) ? 1 : -1;
+        };
+        auto tailnetStatus = [&] {
+            return statusFlag(rawRequest(mainPort, "GET", "/api/status", "win.ts.net:7443",
+                                         {{"X-Forwarded-For", "100.64.0.99"}}));
+        };
+        const int flagTailscale = tailnetStatus();
+        setTailmux(true);
+        const int flagTailmux = tailnetStatus();
+        const int flagDirect = statusFlag(rawRequest(directPort, "GET", "/api/status",
+                                                     "127.0.0.1:" + std::to_string(directPort),
+                                                     {{"Cookie", "tr_direct=" + state.directCfg.token}}));
+        setTailmux(false);
+        if (flagTailscale != 0 || flagTailmux != 1 || flagDirect != 0) {
+            std::fprintf(stderr, "FAIL: needsViewerCandidates tailscale=%d tailmux=%d direct=%d\n",
+                         flagTailscale, flagTailmux, flagDirect);
+            rc = 1;
+            break;
+        }
+
+        // 8. A proxy check made for one backend does not authorize a request after a refresh to the other
+        state.tailscaleProxyVerifier = [&](int, int) { setTailmux(true); return true; };
+        auto rSwitched = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                    {{"X-Forwarded-For", "100.64.0.99"}});
+        state.tailscaleProxyVerifier = [&](int, int) { return trustedProxy.load(); };
+        setTailmux(false);
+        if (rSwitched.status != 403) {
+            std::fprintf(stderr, "FAIL: backend switched during proxy check status=%d\n", rSwitched.status);
+            rc = 1;
+            break;
+        }
+
+        // 9. A refresh during a status request never mixes the url of one tailnet with the flag of another
+        std::atomic<bool> refreshing{true};
+        std::thread refresher([&] {
+            for (bool on = true; refreshing.load(); on = !on) {
+                {
+                    std::lock_guard lock(state.mutex);
+                    state.net.authority = on ? "mux.ts.net:7443" : "app.ts.net:7443";
+                    state.net.cli.tailmux = on;
+                }
+                std::this_thread::yield();
+            }
+        });
+        int mixed = 0;
+        for (int i = 0; i < 100; ++i) {
+            auto r = rawRequest(mainPort, "GET", "/api/status", state.localHost,
+                                {{"X-TailRemote-Local", state.localKey}});
+            auto doc = JsonDoc::parse(r.body);
+            const std::string url = doc.isObject() ? doc.root().str("url") : std::string();
+            const int expected = url == "https://mux.ts.net:7443" ? 1 : 0;
+            if (url.empty() || statusFlag(r) != expected) ++mixed;
+        }
+        refreshing.store(false);
+        refresher.join();
+        if (mixed != 0) {
+            std::fprintf(stderr, "FAIL: %d of 100 status replies mix two tailnets\n", mixed);
             rc = 1;
             break;
         }
