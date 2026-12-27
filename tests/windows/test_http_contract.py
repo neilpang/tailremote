@@ -295,6 +295,12 @@ class HTTPContract(unittest.TestCase):
         next_token=self.direct(p,rotateToken=True)['token']; self.assertNotEqual(token,next_token)
         self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],401)
         self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+next_token},port=p)[0],200)
+    def test_viewer_candidates_flag_absent(self):
+        r=self.request('/api/status'); self.assertEqual(r[0],200)
+        self.assertNotIn('needsViewerCandidates',json.loads(r[2]))
+        p,token=self.enable()
+        r=self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p); self.assertEqual(r[0],200)
+        self.assertNotIn('needsViewerCandidates',json.loads(r[2]))
     def test_direct_rate_limit_peer_ip(self):
         p,token=self.enable()
         for i in range(6):
