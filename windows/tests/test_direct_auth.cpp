@@ -189,5 +189,62 @@ int main() {
         CHECK((sdp.find(candidate) != std::string::npos) == enabled);
         CHECK(tailnet("DELETE", "/api/sessions/" + doc.root().str("sessionID"), {}).status == 200);
     }
+    // A tailmux host sends its ICE checks to the viewer's IPv4 tailnet address, given here a viewer
+    // that came over IPv6, and offers its own IPv4 address plus, with Direct Network, the LAN.
+    // The viewer is 127.0.0.2, so the HTTP source address 127.0.0.1 cannot stand in for it.
+    SOCKET viewer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(viewer != INVALID_SOCKET);
+    sockaddr_in viewerAddr{};
+    viewerAddr.sin_family = AF_INET;
+    viewerAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    int viewerAddrLen = sizeof(viewerAddr);
+    CHECK(bind(viewer, reinterpret_cast<sockaddr*>(&viewerAddr), sizeof(viewerAddr)) == 0);
+    CHECK(getsockname(viewer, reinterpret_cast<sockaddr*>(&viewerAddr), &viewerAddrLen) == 0);
+    DWORD waitMs = 3000;
+    CHECK(setsockopt(viewer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&waitMs), sizeof(waitMs)) == 0);
+    const std::string viewerV6 = "fd7a:115c:a1e0::11";
+    {
+        std::lock_guard lock(proxy.mutex);
+        proxy.net.peers.front().ips.push_back(viewerV6);
+    }
+    {
+        std::lock_guard lock(state.mutex);
+        state.net.cli.tailmux = true;
+        state.net.ip = "100.64.0.10";
+        state.net.selfIps.push_back("fd7a:115c:a1e0::10");
+        state.net.peers.emplace_back().ips = {viewerV6, "127.0.0.2"};
+    }
+    auto mdnsOffer = MutJsonDoc::parseObjectOrEmpty(body);
+    mdnsOffer.root().set("sdp", JsonDoc::parse(body).root().str("sdp") + "a=candidate:1 1 udp 1 a.local " +
+                                std::to_string(ntohs(viewerAddr.sin_port)) + " typ host\r\n");
+    for (bool enabled : {true, false}) {
+        {
+            std::lock_guard lock(state.mutex);
+            state.directCfg.enabled = enabled;
+        }
+        auto fromV6 = [&](const std::string& method, const std::string& path, const std::string& data) {
+            return rawRequest(local.port, method, path, proxy.net.authority,
+                              {{"Origin", "https://" + proxy.net.authority}, {"X-Forwarded-For", viewerV6}}, data);
+        };
+        auto response = fromV6("POST", "/api/offer", mdnsOffer.dump());
+        CHECK(response.status == 200);
+        auto doc = JsonDoc::parse(response.body);
+        auto sdp = doc.root().str("sdp");
+        CHECK(sdp.find(" 100.64.0.10 ") != std::string::npos);
+        CHECK(sdp.find("fd7a:") == std::string::npos);
+        CHECK((sdp.find(candidate) != std::string::npos) == enabled);
+        if (enabled) {
+            // A STUN Binding request: type 0x0001, magic cookie 0x2112A442 at offset 4.
+            char packet[1500];
+            CHECK(recv(viewer, packet, sizeof(packet), 0) >= 20);
+            CHECK(std::string(packet, 2) == std::string("\x00\x01", 2));
+            CHECK(std::string(packet + 4, 4) == "\x21\x12\xA4\x42");
+        } else {
+            // One candidate only. The transport drops the loopback address standing in for the viewer.
+            CHECK(sdp.find("a=candidate:") == sdp.rfind("a=candidate:"));
+        }
+        CHECK(fromV6("DELETE", "/api/sessions/" + doc.root().str("sessionID"), {}).status == 200);
+    }
+    closesocket(viewer);
     return 0;
 }
