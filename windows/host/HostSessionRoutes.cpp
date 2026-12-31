@@ -160,8 +160,9 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             !parseQualityMode(offer, saver, &parseErr))
             return replyError(res, parseErr, 400);
 
-        std::string dns, key, idErr;
+        std::string dns, key, idErr, viewerIp;
         std::vector<std::string> hostIPs;
+        bool rewriteCandidates = false;
         if (!generateId(key, &idErr)) return replyError(res, idErr, 400);
         auto owner = ownerOf(r);
         const auto peerIp = isDirect ? directPeerIP(r) : std::string{};
@@ -202,6 +203,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 hostIPs = {std::move(directIp)};
             } else {
                 hostIPs = net.candidateIps();
+                rewriteCandidates = rewritesViewerCandidates(isDirect, net);
+                if (rewriteCandidates) viewerIp = tailnetIPv4Of(net, owner);
                 if (hostIPs.empty()) return replyError(res, "No Tailscale IP address", 400);
                 allowLan = directCfg.enabled;
                 if (allowLan) {
@@ -285,7 +288,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         const bool hdr = offer.boolean("hdr", false);
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), hostIPs, offer.boolean("audio",false), sdp, ansErr,
+        if (!session->answer(rewriteCandidates ? tailmuxViewerCandidates(offer.str("sdp"), viewerIp) : offer.str("sdp"),
+                             hostIPs, offer.boolean("audio",false), sdp, ansErr,
                              codec, preferred, allowLan, hevcLevel, maxWidth, maxHeight, hdr, saver.value_or(false))) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
